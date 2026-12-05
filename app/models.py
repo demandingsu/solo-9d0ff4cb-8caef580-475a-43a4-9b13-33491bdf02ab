@@ -24,16 +24,74 @@ def _utcnow() -> _dt.datetime:
 
 
 class Material(Base):
-    """A source reel (素材). Brightness is one value per source frame."""
+    """A source reel (素材), pointing at its newest committed upload.
+
+    ``frame_count`` mirrors the current upload's frame count.  The legacy
+    ``brightness_json`` is the legacy whole-reel column.  It stays nullable
+    so databases created before per-frame blocks still accept material
+    inserts; the computation path never reads it, and on startup old values
+    are copied once into blocks (see ``backfill_legacy_uploads``).  New
+    uploads do not write it, so it is ``NULL`` for reels uploaded today.
+    """
 
     __tablename__ = "materials"
 
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
-    brightness_json: Mapped[list[float]] = mapped_column(JSON, nullable=False)
+    brightness_json: Mapped[list[float] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    current_upload_id: Mapped[int | None] = mapped_column(
+        ForeignKey("material_uploads.id"), nullable=True
+    )
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_utcnow)
 
     segments: Mapped[list["Segment"]] = relationship(back_populates="material")
+    current_upload: Mapped["MaterialUpload | None"] = relationship(
+        foreign_keys=[current_upload_id]
+    )
+
+
+class MaterialUpload(Base):
+    """One immutable, committed upload of a reel (whole per-frame array).
+
+    Every POST /materials appends a new row.  A computation pins one upload id
+    per reel and uses its ``frame_count`` for range checks and its blocks for
+    brightness; a later overwrite never mutates it.
+    """
+
+    __tablename__ = "material_uploads"
+    __table_args__ = (UniqueConstraint("material_id", "revision"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    material_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_utcnow)
+
+    blocks: Mapped[list["MaterialBlock"]] = relationship(
+        back_populates="upload",
+        cascade="all, delete-orphan",
+        order_by="MaterialBlock.block_index",
+    )
+
+
+class MaterialBlock(Base):
+    """A fixed-length slice of one upload's brightness array."""
+
+    __tablename__ = "material_blocks"
+    __table_args__ = (UniqueConstraint("upload_id", "block_index"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    upload_id: Mapped[int] = mapped_column(
+        ForeignKey("material_uploads.id", ondelete="CASCADE"), index=True
+    )
+    block_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    frame_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    values_json: Mapped[list[float]] = mapped_column(JSON, nullable=False)
+
+    upload: Mapped[MaterialUpload] = relationship(back_populates="blocks")
 
 
 class EditList(Base):

@@ -9,10 +9,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import models
+from app.material_store import (
+    EditError,
+    ReelSnapshot,
+    load_segment_brightness,
+    resolve_reel_snapshots,
+    validate_edit_list_ranges,
+)
 
-
-class EditError(ValueError):
-    """Raised when an edit list references unknown / out-of-range material."""
+__all__ = [
+    "EditError",
+    "TimelineFrame",
+    "PairInfo",
+    "build_timeline",
+    "compute_review_list",
+]
 
 
 @dataclass(frozen=True)
@@ -21,6 +32,7 @@ class TimelineFrame:
     src_frame: int
     segment_no: int
     position_in_segment: int
+    brightness: float
 
 
 @dataclass(frozen=True)
@@ -56,36 +68,57 @@ def _window_key(frames: list[TimelineFrame]) -> str:
     return digest.hexdigest()[:32]
 
 
-def build_timeline(db: Session, edit_list: models.EditList):
-    """Return (frames, pairs) for one edit-list version."""
-    materials = {
-        m.id: m for m in db.scalars(select(models.Material)).all()
-    }
+def build_timeline(
+    db: Session,
+    edit_list: models.EditList,
+    snapshots: dict[str, ReelSnapshot] | None = None,
+):
+    """Return (frames, pairs) for one edit-list version.
+
+    When ``snapshots`` is supplied every reel is pinned to that upload; the
+    brightness read then touches only blocks intersecting the segments.  When
+    omitted (e.g. the eager check on edit-list arrival) only frame counts are
+    needed, so no brightness is read.
+    """
+    segments = list(edit_list.segments)
+    if snapshots is None:
+        # Frame-count-only validation: no brightness is selected.
+        validate_edit_list_ranges(db, segments)
+        return [], []
+
+    block_cache: dict[tuple[int, int], models.MaterialBlock] = {}
+    segment_values: dict[int, list[float]] = {}
+    for seg in segments:
+        snapshot = snapshots[seg.material_id]
+        segment_values[seg.segment_no] = load_segment_brightness(
+            db,
+            snapshot,
+            seg.src_start,
+            seg.src_end,
+            cache=block_cache,
+        )
+
     frames: list[TimelineFrame] = []
-    for seg in edit_list.segments:
-        mat = materials.get(seg.material_id)
-        if mat is None:
-            raise EditError(f"片段 {seg.segment_no} 引用了不存在的素材 {seg.material_id}")
-        if seg.src_start < 0 or seg.src_end >= mat.frame_count:
-            raise EditError(
-                f"片段 {seg.segment_no} 的源帧范围 {seg.src_start}-{seg.src_end} "
-                f"超出素材 {seg.material_id}（共 {mat.frame_count} 帧）"
-            )
-        for offset, src in enumerate(range(seg.src_start, seg.src_end + 1)):
+    for seg in segments:
+        values = segment_values[seg.segment_no]
+        for offset, (src, value) in enumerate(
+            zip(range(seg.src_start, seg.src_end + 1), values)
+        ):
             frames.append(
                 TimelineFrame(
-                    material_id=mat.id,
+                    material_id=seg.material_id,
                     src_frame=src,
                     segment_no=seg.segment_no,
                     position_in_segment=offset,
+                    brightness=value,
                 )
             )
 
     pairs: list[PairInfo] = []
     for i in range(len(frames) - 1):
         left, right = frames[i], frames[i + 1]
-        bl = materials[left.material_id].brightness_json[left.src_frame]
-        br = materials[right.material_id].brightness_json[right.src_frame]
+        bl = left.brightness
+        br = right.brightness
         pairs.append(
             PairInfo(
                 frame=i,
@@ -118,13 +151,24 @@ def compute_review_list(
       * each listed cut jump is annotated with the cut segment number and the
         source frames on both sides.
 
+    Material consistency:
+      * every reel is pinned to one committed upload id for the whole scan;
+      * frame counts and brightness for that reel come from the same pinned
+        upload, so a concurrent overwrite mid-read cannot mix versions;
+      * all reels are pinned up front, before any brightness is read;
+      * any read past the pinned upload's frame count aborts with EditError
+        before the review list is written (caller rolls back, old lists and
+        review ledger stay intact).
+
     Re-review inheritance (改剪):
       * window identity is the segment/source-frame sequence (window_key);
       * unchanged windows keep their existing review record even if shifted;
       * windows whose segment or source frames changed are re-watched and the
         previous submitted page is returned (status -> returned).
     """
-    frames, pairs = build_timeline(db, edit_list)
+    material_ids = {seg.material_id for seg in edit_list.segments}
+    snapshots = resolve_reel_snapshots(db, material_ids)
+    frames, pairs = build_timeline(db, edit_list, snapshots)
     if len(frames) < n:
         raise EditError(
             f"成片共 {len(frames)} 帧，短于窗口 N={n}，无法形成窗口"

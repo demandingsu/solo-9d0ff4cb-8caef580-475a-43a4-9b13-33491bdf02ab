@@ -38,7 +38,8 @@ def _edit_list_out(el: models.EditList) -> schemas.EditListOut:
 def create_edit_list(payload: schemas.EditListIn, db: Session = Depends(get_db)):
     """收下一份剪辑单（改剪单），自动分配递增版本号。
 
-    支持“先收改剪再算”：此接口只落库，不触发计算。
+    支持“先收改剪再算”：此接口只落库，不触发计算。收单时只用当前已提交
+    上传的**帧数**核对取帧范围，不读亮度。
     """
     max_version = db.scalar(select(func.max(models.EditList.version))) or 0
     edit_list = models.EditList(
@@ -67,7 +68,7 @@ def create_edit_list(payload: schemas.EditListIn, db: Session = Depends(get_db))
         )
     db.flush()
 
-    # Validate references eagerly so a bad edit list is rejected on arrival.
+    # Frame-count-only validation: no brightness is read when accepting.
     try:
         build_timeline(db, edit_list)
     except EditError as exc:

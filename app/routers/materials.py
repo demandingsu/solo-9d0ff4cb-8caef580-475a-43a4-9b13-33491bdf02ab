@@ -7,27 +7,25 @@ from sqlalchemy.orm import Session
 
 from app import models, schemas
 from app.database import get_db
+from app.material_store import EditError, write_upload
 
 router = APIRouter(prefix="/materials", tags=["素材"])
 
 
 @router.post("", response_model=schemas.MaterialOut, status_code=201)
 def upsert_material(payload: schemas.MaterialIn, db: Session = Depends(get_db)):
-    """登记/覆盖一个素材的逐帧亮度。"""
-    existing = db.get(models.Material, payload.material_id)
-    if existing is not None:
-        existing.frame_count = len(payload.brightness)
-        existing.brightness_json = list(payload.brightness)
+    """登记/覆盖一个素材的逐帧亮度。
+
+    每次提交都落成一个新的不可变上传（帧数与亮度同属一次提交），并把素材的
+    当前指针指向它；旧上传保留，正在进行的计算不受影响。
+    """
+    try:
+        write_upload(db, payload.material_id, payload.brightness)
         db.commit()
-        db.refresh(existing)
-        return existing
-    material = models.Material(
-        id=payload.material_id,
-        frame_count=len(payload.brightness),
-        brightness_json=list(payload.brightness),
-    )
-    db.add(material)
-    db.commit()
+    except EditError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
+    material = db.get(models.Material, payload.material_id)
     db.refresh(material)
     return material
 
